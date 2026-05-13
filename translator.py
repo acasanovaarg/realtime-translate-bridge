@@ -34,7 +34,7 @@ class TranslatorConfig:
     input_sample_rate: int = 24000
     output_sample_rate: int = 48000
     chunk_ms: int = 100
-    output_prebuffer_ms: int = 2000
+    output_prebuffer_ms: int = 1000
     tts_voice: str = "marin"
     save_wav: bool = True
     wav_path: str = "translated_output.wav"
