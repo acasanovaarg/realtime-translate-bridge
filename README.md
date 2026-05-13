@@ -116,14 +116,17 @@ http://127.0.0.1:7860
 1. Elegir el microfono fisico en `Input`.
 2. Elegir el dispositivo de salida.
 3. Elegir el idioma destino.
-4. Elegir la voz TTS.
-5. Seleccionar el sample rate de salida.
-6. Marcar o desmarcar `Save WAV recording`.
-7. Presionar `Start Translation`.
-8. Hablar normalmente.
-9. Presionar `Stop` al terminar.
+4. Elegir el modelo TTS.
+5. Elegir la voz TTS.
+6. Seleccionar el sample rate de salida.
+7. Marcar o desmarcar `Save WAV recording`.
+8. Presionar `Start Translation`.
+9. Hablar normalmente.
+10. Presionar `Stop` al terminar.
 
 La app espera a drenar texto pendiente, cola TTS y buffer de audio antes de cerrar, para reducir el riesgo de cortar la ultima frase.
+
+Para comparar latencia de TTS, probar primero `tts-1`, que prioriza menor latencia con menor calidad. `gpt-4o-mini-tts` suele dar mejor control/calidad, y `tts-1-hd` prioriza calidad sobre latencia. Los modelos `gpt-realtime` pertenecen al flujo Realtime y no son un reemplazo directo para el endpoint `audio/speech` que usa esta app.
 
 ## Como redireccionar el audio a un microfono virtual
 
@@ -171,6 +174,11 @@ Las metricas actuales reflejan el pipeline nuevo basado en transcript traducido 
 - `First TTS Audio`
 - `First Playback`
 - `Latest Segment E2E`
+- `Text Wait`
+- `Punct To Queue`
+- `TTS First Byte`
+- `Punct To Audio`
+- `Punct To Playback`
 - `Average Segment E2E`
 - `Average TTS Request`
 - `Average Queue Wait`
@@ -190,10 +198,19 @@ Estas metricas ayudan a distinguir:
 
 - demora inicial de traduccion,
 - espera de segmentacion,
+- si el signo `.`, `!` o `?` se detecta rapido,
 - cola TTS,
 - tiempo de generacion de voz,
 - comportamiento del buffer de salida,
 - y posibles vacios de reproduccion.
+
+Para diagnosticar latencia entre texto visible y audio:
+
+- `Text Wait` mide cuanto tiempo estuvo el texto visible acumulandose hasta que llego puntuacion o fin de segmento.
+- `Punct To Queue` deberia estar cerca de 0 ms. Si sube, el problema esta en la deteccion/encolado local.
+- `TTS First Byte` mide el tiempo del request de speech hasta recibir los primeros bytes de audio.
+- `Punct To Audio` mide desde que se detecto puntuacion hasta que llego el primer audio del TTS.
+- `Punct To Playback` mide desde que se detecto puntuacion hasta el primer `write` al dispositivo de salida. Este es el numero mas cercano a "ya deberia escucharse", aunque el driver o cable virtual todavia puede agregar algo de buffer propio.
 
 ## Notas operativas
 

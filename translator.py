@@ -33,8 +33,9 @@ class TranslatorConfig:
     target_language: str = "en"
     input_sample_rate: int = 24000
     output_sample_rate: int = 48000
-    chunk_ms: int = 100
-    output_prebuffer_ms: int = 1000
+    chunk_ms: int = 200
+    output_prebuffer_ms: int = 500
+    tts_model: str = "gpt-4o-mini-tts"
     tts_voice: str = "marin"
     save_wav: bool = True
     wav_path: str = "translated_output.wav"
@@ -53,8 +54,12 @@ class TranslatorSession:
         self._playback_q: queue.Queue = queue.Queue()
         self._latency_lock = threading.Lock()
         self._playback_lock = threading.Lock()
+        self._timing_lock = threading.Lock()
         self._pending_input = deque()
         self._tts_text_buffer = ""
+        self._tts_text_started_at = None
+        self._segment_seq = 0
+        self._segment_timings = {}
         self.running = False
         self.metrics = self._blank_metrics()
 
@@ -96,6 +101,21 @@ class TranslatorSession:
             "tts_last_segment_end_to_end_ms": None,
             "tts_avg_segment_end_to_end_ms": None,
             "tts_metric_samples": 0,
+            "tts_last_text_wait_ms": None,
+            "tts_avg_text_wait_ms": None,
+            "tts_text_wait_metric_samples": 0,
+            "tts_last_punctuation_to_queue_ms": None,
+            "tts_avg_punctuation_to_queue_ms": None,
+            "tts_punctuation_queue_metric_samples": 0,
+            "tts_last_time_to_first_byte_ms": None,
+            "tts_avg_time_to_first_byte_ms": None,
+            "tts_time_to_first_byte_metric_samples": 0,
+            "tts_last_punctuation_to_first_audio_ms": None,
+            "tts_avg_punctuation_to_first_audio_ms": None,
+            "tts_punctuation_audio_metric_samples": 0,
+            "tts_last_punctuation_to_playback_ms": None,
+            "tts_avg_punctuation_to_playback_ms": None,
+            "tts_playback_metric_samples": 0,
         }
 
     def start(self):
@@ -110,7 +130,11 @@ class TranslatorSession:
             self._pending_input.clear()
         with self._playback_lock:
             self.metrics = self._blank_metrics()
+        with self._timing_lock:
+            self._segment_seq = 0
+            self._segment_timings = {}
         self._tts_text_buffer = ""
+        self._tts_text_started_at = None
         self.metrics["start"] = time.perf_counter()
         self.running = True
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -134,7 +158,7 @@ class TranslatorSession:
         with self._playback_lock:
             playback_buffer_ms = self.metrics["playback_buffer_ms"]
         return {
-            "metric_schema": 4,
+            "metric_schema": 5,
             "running": self.running,
             "runtime_s": round(now - start, 1) if start else 0.0,
             "input_chunks_sent": m["input_chunks_sent"],
@@ -168,6 +192,26 @@ class TranslatorSession:
                 if m["tts_last_segment_end_to_end_ms"] is not None else None,
             "tts_avg_segment_end_to_end_ms": round(m["tts_avg_segment_end_to_end_ms"], 1)
                 if m["tts_avg_segment_end_to_end_ms"] is not None else None,
+            "tts_last_text_wait_ms": round(m["tts_last_text_wait_ms"], 1)
+                if m["tts_last_text_wait_ms"] is not None else None,
+            "tts_avg_text_wait_ms": round(m["tts_avg_text_wait_ms"], 1)
+                if m["tts_avg_text_wait_ms"] is not None else None,
+            "tts_last_punctuation_to_queue_ms": round(m["tts_last_punctuation_to_queue_ms"], 1)
+                if m["tts_last_punctuation_to_queue_ms"] is not None else None,
+            "tts_avg_punctuation_to_queue_ms": round(m["tts_avg_punctuation_to_queue_ms"], 1)
+                if m["tts_avg_punctuation_to_queue_ms"] is not None else None,
+            "tts_last_time_to_first_byte_ms": round(m["tts_last_time_to_first_byte_ms"], 1)
+                if m["tts_last_time_to_first_byte_ms"] is not None else None,
+            "tts_avg_time_to_first_byte_ms": round(m["tts_avg_time_to_first_byte_ms"], 1)
+                if m["tts_avg_time_to_first_byte_ms"] is not None else None,
+            "tts_last_punctuation_to_first_audio_ms": round(m["tts_last_punctuation_to_first_audio_ms"], 1)
+                if m["tts_last_punctuation_to_first_audio_ms"] is not None else None,
+            "tts_avg_punctuation_to_first_audio_ms": round(m["tts_avg_punctuation_to_first_audio_ms"], 1)
+                if m["tts_avg_punctuation_to_first_audio_ms"] is not None else None,
+            "tts_last_punctuation_to_playback_ms": round(m["tts_last_punctuation_to_playback_ms"], 1)
+                if m["tts_last_punctuation_to_playback_ms"] is not None else None,
+            "tts_avg_punctuation_to_playback_ms": round(m["tts_avg_punctuation_to_playback_ms"], 1)
+                if m["tts_avg_punctuation_to_playback_ms"] is not None else None,
             "first_tts_audio_ms": round((m["first_tts_audio"] - start) * 1000, 1)
                 if m["first_tts_audio"] and start else None,
             "first_playback_ms": round((m["first_playback"] - start) * 1000, 1)
@@ -219,8 +263,21 @@ class TranslatorSession:
                     "duration_s": duration_s,
                 })
 
-    def _queue_tts_text(self, delta: str = "", final: bool = False):
+    def _record_average(self, last_key: str, avg_key: str, samples_key: str, value: float):
+        samples = self.metrics[samples_key] + 1
+        self.metrics[last_key] = value
+        self.metrics[avg_key] = (
+            value
+            if self.metrics[avg_key] is None
+            else self.metrics[avg_key] + ((value - self.metrics[avg_key]) / samples)
+        )
+        self.metrics[samples_key] = samples
+
+    def _queue_tts_text(self, delta: str = "", final: bool = False, received_at: Optional[float] = None):
+        now = received_at if received_at is not None else time.perf_counter()
         if delta:
+            if not self._tts_text_buffer.strip() and delta.strip():
+                self._tts_text_started_at = now
             self._tts_text_buffer += delta
 
         text = self._tts_text_buffer
@@ -230,10 +287,17 @@ class TranslatorSession:
 
         if final:
             segment = text.strip()
+            punctuation_detected_at = now
+            text_started_at = self._tts_text_started_at
             self._tts_text_buffer = ""
+            self._tts_text_started_at = None
         elif flush_upto >= 0:
             segment = text[:flush_upto + 1].strip()
-            self._tts_text_buffer = text[flush_upto + 1:].lstrip()
+            punctuation_detected_at = now
+            text_started_at = self._tts_text_started_at
+            remainder = text[flush_upto + 1:].lstrip()
+            self._tts_text_buffer = remainder
+            self._tts_text_started_at = now if remainder.strip() else None
         else:
             return
 
@@ -253,9 +317,34 @@ class TranslatorSession:
                 continue
 
             queued_at = time.perf_counter()
+            with self._timing_lock:
+                self._segment_seq += 1
+                segment_id = self._segment_seq
+                self._segment_timings[segment_id] = {
+                    "text_started_at": text_started_at,
+                    "punctuation_detected_at": punctuation_detected_at,
+                    "queued_at": queued_at,
+                    "first_audio_at": None,
+                    "first_playback_at": None,
+                }
+            if text_started_at is not None:
+                self._record_average(
+                    "tts_last_text_wait_ms",
+                    "tts_avg_text_wait_ms",
+                    "tts_text_wait_metric_samples",
+                    (queued_at - text_started_at) * 1000.0,
+                )
+            self._record_average(
+                "tts_last_punctuation_to_queue_ms",
+                "tts_avg_punctuation_to_queue_ms",
+                "tts_punctuation_queue_metric_samples",
+                (queued_at - punctuation_detected_at) * 1000.0,
+            )
             self._tts_q.put({
+                "id": segment_id,
                 "text": part,
                 "queued_at": queued_at,
+                "punctuation_detected_at": punctuation_detected_at,
             })
             self.metrics["tts_segments_queued"] += 1
             self.metrics["tts_pending_segments"] += 1
@@ -272,12 +361,14 @@ class TranslatorSession:
                 continue
 
             try:
+                segment_id = segment_item["id"]
                 segment = segment_item["text"]
                 queued_at = segment_item["queued_at"]
+                punctuation_detected_at = segment_item["punctuation_detected_at"]
                 request_started_at = time.perf_counter()
                 queue_wait_ms = (request_started_at - queued_at) * 1000.0
                 payload = json.dumps({
-                    "model": "gpt-4o-mini-tts",
+                    "model": self.config.tts_model,
                     "voice": self.config.tts_voice,
                     "input": segment,
                     "response_format": "pcm",
@@ -301,6 +392,25 @@ class TranslatorSession:
                         now = time.perf_counter()
                         if first_audio_at is None:
                             first_audio_at = now
+                            time_to_first_byte_ms = (first_audio_at - request_started_at) * 1000.0
+                            punctuation_to_first_audio_ms = (
+                                first_audio_at - punctuation_detected_at
+                            ) * 1000.0
+                            self._record_average(
+                                "tts_last_time_to_first_byte_ms",
+                                "tts_avg_time_to_first_byte_ms",
+                                "tts_time_to_first_byte_metric_samples",
+                                time_to_first_byte_ms,
+                            )
+                            self._record_average(
+                                "tts_last_punctuation_to_first_audio_ms",
+                                "tts_avg_punctuation_to_first_audio_ms",
+                                "tts_punctuation_audio_metric_samples",
+                                punctuation_to_first_audio_ms,
+                            )
+                            with self._timing_lock:
+                                if segment_id in self._segment_timings:
+                                    self._segment_timings[segment_id]["first_audio_at"] = first_audio_at
                             if self.metrics["first_tts_audio"] is None:
                                 self.metrics["first_tts_audio"] = now
                         previous_chunk_at = now
@@ -310,7 +420,7 @@ class TranslatorSession:
                         self.metrics["audio_chunks"] += 1
                         self.metrics["output_audio_bytes"] += len(pcm_bytes)
                         pcm = self._resample(np.frombuffer(pcm_bytes, dtype=np.int16))
-                        self._enqueue_playback(pcm)
+                        self._enqueue_playback(pcm, segment_id)
                     request_finished_at = time.perf_counter()
                     request_ms = (request_finished_at - request_started_at) * 1000.0
                     end_to_end_ms = (
@@ -359,11 +469,11 @@ class TranslatorSession:
         f = resample_poly(f, self._up, self._down)
         return np.clip(f * 32767.0, -32768, 32767).astype(np.int16)
 
-    def _enqueue_playback(self, pcm: np.ndarray):
+    def _enqueue_playback(self, pcm: np.ndarray, segment_id: Optional[int] = None):
         if len(pcm) == 0:
             return
         duration_ms = len(pcm) / self.config.output_sample_rate * 1000.0
-        self._playback_q.put((pcm, duration_ms))
+        self._playback_q.put((pcm, duration_ms, segment_id))
         with self._playback_lock:
             self.metrics["playback_buffer_ms"] += duration_ms
 
@@ -373,7 +483,7 @@ class TranslatorSession:
         first_buffer_at = None
         while not self._stop.is_set():
             try:
-                pcm, duration_ms = self._playback_q.get(timeout=0.1)
+                pcm, duration_ms, segment_id = self._playback_q.get(timeout=0.1)
             except queue.Empty:
                 if (
                     self._draining.is_set()
@@ -384,7 +494,7 @@ class TranslatorSession:
                 if self.metrics["playback_started"]:
                     starve_started = time.perf_counter()
                     try:
-                        pcm, duration_ms = self._playback_q.get(timeout=0.5)
+                        pcm, duration_ms, segment_id = self._playback_q.get(timeout=0.5)
                     except queue.Empty:
                         starve_ms = (time.perf_counter() - starve_started) * 1000.0
                         with self._playback_lock:
@@ -400,7 +510,7 @@ class TranslatorSession:
 
             if first_buffer_at is None:
                 first_buffer_at = time.perf_counter()
-            buffered_audio.append((pcm, duration_ms))
+            buffered_audio.append((pcm, duration_ms, segment_id))
             buffered_ms += duration_ms
             if not self.metrics["playback_started"] and buffered_ms < self.config.output_prebuffer_ms:
                 continue
@@ -415,8 +525,23 @@ class TranslatorSession:
                     ) * 1000.0 if first_buffer_at is not None else 0.0
 
             while buffered_audio and not self._stop.is_set():
-                next_pcm, next_duration_ms = buffered_audio.popleft()
+                next_pcm, next_duration_ms, next_segment_id = buffered_audio.popleft()
                 write_start = time.perf_counter()
+                if next_segment_id is not None:
+                    with self._timing_lock:
+                        timing = self._segment_timings.get(next_segment_id)
+                        if timing and timing["first_playback_at"] is None:
+                            timing["first_playback_at"] = write_start
+                            punctuation_to_playback_ms = (
+                                write_start - timing["punctuation_detected_at"]
+                            ) * 1000.0
+                            self._record_average(
+                                "tts_last_punctuation_to_playback_ms",
+                                "tts_avg_punctuation_to_playback_ms",
+                                "tts_playback_metric_samples",
+                                punctuation_to_playback_ms,
+                            )
+                            self._segment_timings.pop(next_segment_id, None)
                 if wav:
                     wav.writeframes(next_pcm.tobytes())
                 out.write(next_pcm)
@@ -511,7 +636,7 @@ class TranslatorSession:
                                 if self.metrics["first_transcript"] is None:
                                     self.metrics["first_transcript"] = now
                                 self.metrics["last_transcript"] = now
-                                self._queue_tts_text(ev["delta"])
+                                self._queue_tts_text(ev["delta"], received_at=now)
                                 self._emit({"type": "transcript", "delta": ev["delta"]})
 
                             elif etype == "session.output_transcript.done":

@@ -107,6 +107,7 @@ class StartReq(BaseModel):
     output_device: int
     target_language: str = "en"
     output_sample_rate: int = 48000
+    tts_model: str = "gpt-4o-mini-tts"
     tts_voice: str = "marin"
     save_wav: bool = True
 
@@ -120,6 +121,7 @@ async def api_start(req: StartReq):
         output_device=req.output_device,
         target_language=req.target_language,
         output_sample_rate=req.output_sample_rate,
+        tts_model=req.tts_model,
         tts_voice=req.tts_voice,
         save_wav=req.save_wav,
     )

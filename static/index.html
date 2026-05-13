@@ -348,22 +348,17 @@ select option { background: var(--card); }
       </div>
 
       <div class="field">
-        <label for="selVoice">TTS voice</label>
-        <select id="selVoice">
-          <option value="marin" selected>Marin</option>
-          <option value="cedar">Cedar</option>
-          <option value="alloy">Alloy</option>
-          <option value="ash">Ash</option>
-          <option value="ballad">Ballad</option>
-          <option value="coral">Coral</option>
-          <option value="echo">Echo</option>
-          <option value="fable">Fable</option>
-          <option value="nova">Nova</option>
-          <option value="onyx">Onyx</option>
-          <option value="sage">Sage</option>
-          <option value="shimmer">Shimmer</option>
-          <option value="verse">Verse</option>
+        <label for="selTtsModel">TTS model</label>
+        <select id="selTtsModel" onchange="updateVoiceOptions()">
+          <option value="gpt-4o-mini-tts" selected>gpt-4o-mini-tts</option>
+          <option value="tts-1">tts-1 (lower latency)</option>
+          <option value="tts-1-hd">tts-1-hd</option>
         </select>
+      </div>
+
+      <div class="field">
+        <label for="selVoice">TTS voice</label>
+        <select id="selVoice"></select>
       </div>
 
       <div class="field">
@@ -430,6 +425,31 @@ select option { background: var(--card); }
           <div class="metric-lbl">Latest Segment E2E</div>
           <div class="metric-val" id="mLatestSegment">—</div>
           <div class="metric-sub">ms queue to first TTS bytes</div>
+        </div>
+        <div class="metric">
+          <div class="metric-lbl">Text Wait</div>
+          <div class="metric-val" id="mTextWait">—</div>
+          <div class="metric-sub">ms waiting for punctuation</div>
+        </div>
+        <div class="metric">
+          <div class="metric-lbl">Punct To Queue</div>
+          <div class="metric-val" id="mPunctQueue">—</div>
+          <div class="metric-sub">ms detection overhead</div>
+        </div>
+        <div class="metric">
+          <div class="metric-lbl">TTS First Byte</div>
+          <div class="metric-val" id="mTtsFirstByte">—</div>
+          <div class="metric-sub">ms request to first bytes</div>
+        </div>
+        <div class="metric">
+          <div class="metric-lbl">Punct To Audio</div>
+          <div class="metric-val" id="mPunctAudio">—</div>
+          <div class="metric-sub">ms until TTS bytes</div>
+        </div>
+        <div class="metric">
+          <div class="metric-lbl">Punct To Playback</div>
+          <div class="metric-val" id="mPunctPlayback">—</div>
+          <div class="metric-sub">ms until device write</div>
         </div>
         <div class="metric">
           <div class="metric-lbl">First Transcript</div>
@@ -517,6 +537,40 @@ select option { background: var(--card); }
 let ws;
 let transcript = '';
 let hasTranscript = false;
+const modernVoices = [
+  ['marin', 'Marin'],
+  ['cedar', 'Cedar'],
+  ['alloy', 'Alloy'],
+  ['ash', 'Ash'],
+  ['ballad', 'Ballad'],
+  ['coral', 'Coral'],
+  ['echo', 'Echo'],
+  ['fable', 'Fable'],
+  ['nova', 'Nova'],
+  ['onyx', 'Onyx'],
+  ['sage', 'Sage'],
+  ['shimmer', 'Shimmer'],
+  ['verse', 'Verse'],
+];
+const classicVoices = [
+  ['alloy', 'Alloy'],
+  ['echo', 'Echo'],
+  ['fable', 'Fable'],
+  ['onyx', 'Onyx'],
+  ['nova', 'Nova'],
+  ['shimmer', 'Shimmer'],
+];
+
+function updateVoiceOptions() {
+  const model = document.getElementById('selTtsModel').value;
+  const voiceSel = document.getElementById('selVoice');
+  const previous = voiceSel.value || 'marin';
+  const voices = model === 'gpt-4o-mini-tts' ? modernVoices : classicVoices;
+  voiceSel.innerHTML = voices.map(([value, label]) =>
+    `<option value="${value}">${label}</option>`
+  ).join('');
+  voiceSel.value = voices.some(([value]) => value === previous) ? previous : voices[0][0];
+}
 
 function connectWS() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -602,10 +656,16 @@ function copyTranscript() {
 function onMetrics(data) {
   if (!data) return;
   const hasPipelineMetrics = data.metric_schema >= 4;
+  const hasLatencyBreakdown = data.metric_schema >= 5;
   setText('mRuntime',    data.runtime_s !== undefined ? data.runtime_s.toFixed(1) : '—');
   setText('mFirstAudio', hasPipelineMetrics ? fmtMs(data.first_tts_audio_ms) : 'old api');
   setText('mFirstPlayback', hasPipelineMetrics ? fmtMs(data.first_playback_ms) : 'old api');
   setText('mLatestSegment', hasPipelineMetrics ? fmtMs(data.tts_last_segment_end_to_end_ms) : 'old api');
+  setText('mTextWait', hasLatencyBreakdown ? fmtMs(data.tts_last_text_wait_ms) : 'old api');
+  setText('mPunctQueue', hasLatencyBreakdown ? fmtMs(data.tts_last_punctuation_to_queue_ms) : 'old api');
+  setText('mTtsFirstByte', hasLatencyBreakdown ? fmtMs(data.tts_last_time_to_first_byte_ms) : 'old api');
+  setText('mPunctAudio', hasLatencyBreakdown ? fmtMs(data.tts_last_punctuation_to_first_audio_ms) : 'old api');
+  setText('mPunctPlayback', hasLatencyBreakdown ? fmtMs(data.tts_last_punctuation_to_playback_ms) : 'old api');
   setText('mFirstTx',    data.first_transcript_ms != null ? data.first_transcript_ms.toFixed(0) : '—');
   setText('mChunks',     data.audio_chunks ?? '—');
   setText('mBytes',      fmtBytes(data.output_audio_bytes ?? 0));
@@ -648,6 +708,7 @@ async function startSession() {
     output_device:      parseInt(document.getElementById('selOutput').value),
     target_language:    document.getElementById('selLang').value,
     output_sample_rate: parseInt(document.getElementById('selRate').value),
+    tts_model:          document.getElementById('selTtsModel').value,
     tts_voice:           document.getElementById('selVoice').value,
     save_wav:           document.getElementById('chkWav').checked,
   };
@@ -705,6 +766,7 @@ async function loadLanguages() {
 
 window.addEventListener('DOMContentLoaded', () => {
   connectWS();
+  updateVoiceOptions();
   loadDevices();
   loadLanguages();
 });
