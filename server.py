@@ -8,12 +8,14 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
+from tts_backends.local_xtts import get_local_xtts_backend, list_voice_files
 from translator import TranslatorConfig, TranslatorSession
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
     global _loop
     _loop = asyncio.get_running_loop()
+    get_local_xtts_backend().start()
     heartbeat_task = asyncio.create_task(_heartbeat())
     try:
         yield
@@ -23,6 +25,7 @@ async def _lifespan(app: FastAPI):
             await heartbeat_task
         except asyncio.CancelledError:
             pass
+        get_local_xtts_backend().stop()
 
 
 app = FastAPI(title="Realtime Translator", lifespan=_lifespan)
@@ -100,6 +103,19 @@ LANGUAGES = {
 def get_languages():
     return [{"code": k, "name": v} for k, v in sorted(LANGUAGES.items(), key=lambda x: x[1])]
 
+
+@app.get("/api/tts/local/status")
+def get_local_tts_status():
+    backend = get_local_xtts_backend()
+    return backend.status()
+
+
+@app.get("/api/tts/local/voices")
+def get_local_tts_voices():
+    backend = get_local_xtts_backend()
+    voices = backend.voices() or list_voice_files()
+    return {"voices": voices}
+
 # ── Session control ───────────────────────────────────────────────────────────
 
 class StartReq(BaseModel):
@@ -107,6 +123,7 @@ class StartReq(BaseModel):
     output_device: int
     target_language: str = "en"
     output_sample_rate: int = 48000
+    tts_provider: str = "openai"
     tts_model: str = "gpt-4o-mini-tts"
     tts_voice: str = "marin"
     save_wav: bool = True
@@ -121,6 +138,7 @@ async def api_start(req: StartReq):
         output_device=req.output_device,
         target_language=req.target_language,
         output_sample_rate=req.output_sample_rate,
+        tts_provider=req.tts_provider,
         tts_model=req.tts_model,
         tts_voice=req.tts_voice,
         save_wav=req.save_wav,

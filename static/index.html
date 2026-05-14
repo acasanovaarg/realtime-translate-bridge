@@ -124,6 +124,7 @@ header {
 
 .field { margin-bottom: 11px; }
 .field:last-of-type { margin-bottom: 0; }
+.hidden { display: none; }
 
 .field > label {
   display: block;
@@ -348,6 +349,14 @@ select option { background: var(--card); }
       </div>
 
       <div class="field">
+        <label for="selTtsProvider">TTS provider</label>
+        <select id="selTtsProvider" onchange="updateTtsControls()">
+          <option value="openai" selected>OpenAI Speech</option>
+          <option value="local_xtts">Local XTTS</option>
+        </select>
+      </div>
+
+      <div class="field" id="fieldTtsModel">
         <label for="selTtsModel">TTS model</label>
         <select id="selTtsModel" onchange="updateVoiceOptions()">
           <option value="gpt-4o-mini-tts" selected>gpt-4o-mini-tts</option>
@@ -388,6 +397,11 @@ select option { background: var(--card); }
       <div class="vu-label" id="vuLabel">Microphone — idle</div>
       <div class="vu-track"><div class="vu-fill" id="vuFill"></div></div>
     </div>
+
+    <div class="card">
+      <div class="card-label">Local XTTS</div>
+      <div class="metric-sub" id="localTtsStatus">starting…</div>
+    </div>
   </aside>
 
   <!-- Main content -->
@@ -407,9 +421,19 @@ select option { background: var(--card); }
       <div class="card-label" style="margin-bottom:12px">Live Metrics</div>
       <div class="metrics-grid">
         <div class="metric">
+          <div class="metric-lbl">TTS Provider</div>
+          <div class="metric-val" id="mTtsProvider">—</div>
+          <div class="metric-sub" id="mTtsProviderSub">model / voice</div>
+        </div>
+        <div class="metric">
           <div class="metric-lbl">Runtime</div>
           <div class="metric-val" id="mRuntime">—</div>
-          <div class="metric-sub">seconds</div>
+          <div class="metric-sub">seconds after connect</div>
+        </div>
+        <div class="metric">
+          <div class="metric-lbl">Connect Time</div>
+          <div class="metric-val" id="mConnectTime">—</div>
+          <div class="metric-sub">ms until session ready</div>
         </div>
         <div class="metric">
           <div class="metric-lbl">First TTS Audio</div>
@@ -477,6 +501,16 @@ select option { background: var(--card); }
           <div class="metric-sub">ms per synthesized segment</div>
         </div>
         <div class="metric">
+          <div class="metric-lbl">TTS Audio Len</div>
+          <div class="metric-val" id="mTtsAudioLen">—</div>
+          <div class="metric-sub">ms latest segment audio</div>
+        </div>
+        <div class="metric">
+          <div class="metric-lbl">TTS RTF</div>
+          <div class="metric-val" id="mTtsRtf">—</div>
+          <div class="metric-sub">generation / audio duration</div>
+        </div>
+        <div class="metric">
           <div class="metric-lbl">Average Queue Wait</div>
           <div class="metric-val" id="mAvgQueue">—</div>
           <div class="metric-sub">ms before TTS starts</div>
@@ -537,6 +571,7 @@ select option { background: var(--card); }
 let ws;
 let transcript = '';
 let hasTranscript = false;
+let localVoices = [];
 const modernVoices = [
   ['marin', 'Marin'],
   ['cedar', 'Cedar'],
@@ -561,10 +596,27 @@ const classicVoices = [
   ['shimmer', 'Shimmer'],
 ];
 
+function updateTtsControls() {
+  const provider = document.getElementById('selTtsProvider').value;
+  document.getElementById('fieldTtsModel').classList.toggle('hidden', provider === 'local_xtts');
+  updateVoiceOptions();
+}
+
 function updateVoiceOptions() {
-  const model = document.getElementById('selTtsModel').value;
+  const provider = document.getElementById('selTtsProvider').value;
   const voiceSel = document.getElementById('selVoice');
   const previous = voiceSel.value || 'marin';
+  if (provider === 'local_xtts') {
+    voiceSel.innerHTML = localVoices.length
+      ? localVoices.map(v => `<option value="${v.id}">${v.name}</option>`).join('')
+      : '<option value="">No local voices found</option>';
+    voiceSel.value = localVoices.some(v => v.id === previous)
+      ? previous
+      : (localVoices[0]?.id || '');
+    return;
+  }
+
+  const model = document.getElementById('selTtsModel').value;
   const voices = model === 'gpt-4o-mini-tts' ? modernVoices : classicVoices;
   voiceSel.innerHTML = voices.map(([value, label]) =>
     `<option value="${value}">${label}</option>`
@@ -657,7 +709,12 @@ function onMetrics(data) {
   if (!data) return;
   const hasPipelineMetrics = data.metric_schema >= 4;
   const hasLatencyBreakdown = data.metric_schema >= 5;
+  const hasConnectionBaseline = data.metric_schema >= 6;
+  const providerLabel = data.tts_provider === 'local_xtts' ? 'Local XTTS' : 'OpenAI';
+  setText('mTtsProvider', providerLabel);
+  setText('mTtsProviderSub', [data.tts_model, data.tts_voice].filter(Boolean).join(' / ') || 'model / voice');
   setText('mRuntime',    data.runtime_s !== undefined ? data.runtime_s.toFixed(1) : '—');
+  setText('mConnectTime', hasConnectionBaseline ? fmtMs(data.connect_time_ms) : 'old api');
   setText('mFirstAudio', hasPipelineMetrics ? fmtMs(data.first_tts_audio_ms) : 'old api');
   setText('mFirstPlayback', hasPipelineMetrics ? fmtMs(data.first_playback_ms) : 'old api');
   setText('mLatestSegment', hasPipelineMetrics ? fmtMs(data.tts_last_segment_end_to_end_ms) : 'old api');
@@ -671,6 +728,8 @@ function onMetrics(data) {
   setText('mBytes',      fmtBytes(data.output_audio_bytes ?? 0));
   setText('mAvgSegment', hasPipelineMetrics ? fmtMs(data.tts_avg_segment_end_to_end_ms) : 'old api');
   setText('mAvgRequest', hasPipelineMetrics ? fmtMs(data.tts_avg_request_ms) : 'old api');
+  setText('mTtsAudioLen', data.tts_last_audio_ms != null ? fmtMs(data.tts_last_audio_ms) : '—');
+  setText('mTtsRtf', data.tts_last_rtf != null ? Number(data.tts_last_rtf).toFixed(2) : '—');
   setText('mAvgQueue', hasPipelineMetrics ? fmtMs(data.tts_avg_queue_wait_ms) : 'old api');
   setText('mLastQueue', hasPipelineMetrics ? fmtMs(data.tts_last_queue_wait_ms) : 'old api');
   setText('mLastRequest', hasPipelineMetrics ? fmtMs(data.tts_last_request_ms) : 'old api');
@@ -708,6 +767,7 @@ async function startSession() {
     output_device:      parseInt(document.getElementById('selOutput').value),
     target_language:    document.getElementById('selLang').value,
     output_sample_rate: parseInt(document.getElementById('selRate').value),
+    tts_provider:       document.getElementById('selTtsProvider').value,
     tts_model:          document.getElementById('selTtsModel').value,
     tts_voice:           document.getElementById('selVoice').value,
     save_wav:           document.getElementById('chkWav').checked,
@@ -764,11 +824,39 @@ async function loadLanguages() {
   ).join('');
 }
 
+async function loadLocalVoices() {
+  try {
+    const data = await (await fetch('/api/tts/local/voices')).json();
+    localVoices = data.voices || [];
+  } catch {
+    localVoices = [];
+  }
+  updateVoiceOptions();
+}
+
+async function loadLocalStatus() {
+  try {
+    const data = await (await fetch('/api/tts/local/status')).json();
+    const parts = [data.state || 'unknown'];
+    if (data.device) parts.push(data.device);
+    if (data.voices_loaded != null) parts.push(`${data.voices_loaded} voices`);
+    if (data.model_load_ms != null) parts.push(`model ${fmtMs(data.model_load_ms)}`);
+    if (data.voice_cache_ms != null) parts.push(`voices ${fmtMs(data.voice_cache_ms)}`);
+    if (data.error) parts.push(data.error);
+    setText('localTtsStatus', parts.join(' · '));
+  } catch {
+    setText('localTtsStatus', 'unavailable');
+  }
+}
+
 window.addEventListener('DOMContentLoaded', () => {
   connectWS();
-  updateVoiceOptions();
+  updateTtsControls();
   loadDevices();
   loadLanguages();
+  loadLocalVoices();
+  loadLocalStatus();
+  setInterval(loadLocalStatus, 3000);
 });
 </script>
 </body>

@@ -1,8 +1,6 @@
 import os
 import json
 import base64
-import urllib.error
-import urllib.request
 import wave
 import queue
 import threading
@@ -17,13 +15,14 @@ import sounddevice as sd
 import websocket
 from scipy.signal import resample_poly
 from dotenv import load_dotenv
+from tts_backends.local_xtts import get_local_xtts_backend
+from tts_backends.openai_speech import OpenAISpeechBackend
 
 load_dotenv()
 
 MODEL = "gpt-realtime-translate"
 WS_URL = f"wss://api.openai.com/v1/realtime/translations?model={MODEL}"
 API_KEY = os.getenv("OPENAI_API_KEY")
-TTS_URL = "https://api.openai.com/v1/audio/speech"
 
 
 @dataclass
@@ -35,6 +34,7 @@ class TranslatorConfig:
     output_sample_rate: int = 48000
     chunk_ms: int = 200
     output_prebuffer_ms: int = 500
+    tts_provider: str = "openai"
     tts_model: str = "gpt-4o-mini-tts"
     tts_voice: str = "marin"
     save_wav: bool = True
@@ -71,6 +71,10 @@ class TranslatorSession:
     def _blank_metrics() -> dict:
         return {
             "start": None,
+            "connected_at": None,
+            "tts_provider": None,
+            "tts_model": None,
+            "tts_voice": None,
             "first_input_sent": None,
             "first_transcript": None,
             "first_tts_audio": None,
@@ -98,6 +102,10 @@ class TranslatorSession:
             "tts_avg_queue_wait_ms": None,
             "tts_last_request_ms": None,
             "tts_avg_request_ms": None,
+            "tts_last_audio_ms": None,
+            "tts_avg_audio_ms": None,
+            "tts_last_rtf": None,
+            "tts_avg_rtf": None,
             "tts_last_segment_end_to_end_ms": None,
             "tts_avg_segment_end_to_end_ms": None,
             "tts_metric_samples": 0,
@@ -136,6 +144,9 @@ class TranslatorSession:
         self._tts_text_buffer = ""
         self._tts_text_started_at = None
         self.metrics["start"] = time.perf_counter()
+        self.metrics["tts_provider"] = self.config.tts_provider
+        self.metrics["tts_model"] = self.config.tts_model
+        self.metrics["tts_voice"] = self.config.tts_voice
         self.running = True
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -155,12 +166,18 @@ class TranslatorSession:
         m = self.metrics
         now = time.perf_counter()
         start = m["start"]
+        metric_start = m["connected_at"] or start
         with self._playback_lock:
             playback_buffer_ms = self.metrics["playback_buffer_ms"]
         return {
-            "metric_schema": 5,
+            "metric_schema": 7,
             "running": self.running,
-            "runtime_s": round(now - start, 1) if start else 0.0,
+            "runtime_s": round(now - metric_start, 1) if metric_start else 0.0,
+            "connect_time_ms": round((m["connected_at"] - start) * 1000, 1)
+                if m["connected_at"] and start else None,
+            "tts_provider": m["tts_provider"],
+            "tts_model": m["tts_model"],
+            "tts_voice": m["tts_voice"],
             "input_chunks_sent": m["input_chunks_sent"],
             "input_audio_ms_sent": round(m["input_audio_ms_sent"], 1),
             "audio_chunks": m["audio_chunks"],
@@ -188,6 +205,14 @@ class TranslatorSession:
                 if m["tts_last_request_ms"] is not None else None,
             "tts_avg_request_ms": round(m["tts_avg_request_ms"], 1)
                 if m["tts_avg_request_ms"] is not None else None,
+            "tts_last_audio_ms": round(m["tts_last_audio_ms"], 1)
+                if m["tts_last_audio_ms"] is not None else None,
+            "tts_avg_audio_ms": round(m["tts_avg_audio_ms"], 1)
+                if m["tts_avg_audio_ms"] is not None else None,
+            "tts_last_rtf": round(m["tts_last_rtf"], 3)
+                if m["tts_last_rtf"] is not None else None,
+            "tts_avg_rtf": round(m["tts_avg_rtf"], 3)
+                if m["tts_avg_rtf"] is not None else None,
             "tts_last_segment_end_to_end_ms": round(m["tts_last_segment_end_to_end_ms"], 1)
                 if m["tts_last_segment_end_to_end_ms"] is not None else None,
             "tts_avg_segment_end_to_end_ms": round(m["tts_avg_segment_end_to_end_ms"], 1)
@@ -212,12 +237,12 @@ class TranslatorSession:
                 if m["tts_last_punctuation_to_playback_ms"] is not None else None,
             "tts_avg_punctuation_to_playback_ms": round(m["tts_avg_punctuation_to_playback_ms"], 1)
                 if m["tts_avg_punctuation_to_playback_ms"] is not None else None,
-            "first_tts_audio_ms": round((m["first_tts_audio"] - start) * 1000, 1)
-                if m["first_tts_audio"] and start else None,
-            "first_playback_ms": round((m["first_playback"] - start) * 1000, 1)
-                if m["first_playback"] and start else None,
-            "first_transcript_ms": round((m["first_transcript"] - start) * 1000, 1)
-                if m["first_transcript"] and start else None,
+            "first_tts_audio_ms": round((m["first_tts_audio"] - metric_start) * 1000, 1)
+                if m["first_tts_audio"] and metric_start else None,
+            "first_playback_ms": round((m["first_playback"] - metric_start) * 1000, 1)
+                if m["first_playback"] and metric_start else None,
+            "first_transcript_ms": round((m["first_transcript"] - metric_start) * 1000, 1)
+                if m["first_transcript"] and metric_start else None,
         }
 
     def _emit(self, event: dict):
@@ -272,6 +297,15 @@ class TranslatorSession:
             else self.metrics[avg_key] + ((value - self.metrics[avg_key]) / samples)
         )
         self.metrics[samples_key] = samples
+
+    def _tts_backend(self):
+        if self.config.tts_provider == "local_xtts":
+            return get_local_xtts_backend()
+        return OpenAISpeechBackend(
+            api_key=API_KEY,
+            model=self.config.tts_model,
+            voice=self.config.tts_voice,
+        )
 
     def _queue_tts_text(self, delta: str = "", final: bool = False, received_at: Optional[float] = None):
         now = received_at if received_at is not None else time.perf_counter()
@@ -352,6 +386,7 @@ class TranslatorSession:
 
     def _tts_worker(self):
         previous_chunk_at = None
+        backend = self._tts_backend()
         while not self._stop.is_set():
             try:
                 segment_item = self._tts_q.get(timeout=0.1)
@@ -367,92 +402,101 @@ class TranslatorSession:
                 punctuation_detected_at = segment_item["punctuation_detected_at"]
                 request_started_at = time.perf_counter()
                 queue_wait_ms = (request_started_at - queued_at) * 1000.0
-                payload = json.dumps({
-                    "model": self.config.tts_model,
-                    "voice": self.config.tts_voice,
-                    "input": segment,
-                    "response_format": "pcm",
-                }).encode("utf-8")
-                request = urllib.request.Request(
-                    TTS_URL,
-                    data=payload,
-                    headers={
-                        "Authorization": f"Bearer {API_KEY}",
-                        "Content-Type": "application/json",
-                    },
-                    method="POST",
+                first_audio_at = None
+                segment_audio_ms = 0.0
+                local_rtf = None
+                for chunk in backend.synthesize(
+                    segment,
+                    voice=self.config.tts_voice,
+                    language=self.config.target_language,
+                    stop_event=self._stop,
+                ):
+                    pcm_bytes = chunk.pcm
+                    if not pcm_bytes:
+                        continue
+
+                    now = time.perf_counter()
+                    if first_audio_at is None:
+                        first_audio_at = now
+                        time_to_first_byte_ms = (first_audio_at - request_started_at) * 1000.0
+                        punctuation_to_first_audio_ms = (
+                            first_audio_at - punctuation_detected_at
+                        ) * 1000.0
+                        self._record_average(
+                            "tts_last_time_to_first_byte_ms",
+                            "tts_avg_time_to_first_byte_ms",
+                            "tts_time_to_first_byte_metric_samples",
+                            time_to_first_byte_ms,
+                        )
+                        self._record_average(
+                            "tts_last_punctuation_to_first_audio_ms",
+                            "tts_avg_punctuation_to_first_audio_ms",
+                            "tts_punctuation_audio_metric_samples",
+                            punctuation_to_first_audio_ms,
+                        )
+                        with self._timing_lock:
+                            if segment_id in self._segment_timings:
+                                self._segment_timings[segment_id]["first_audio_at"] = first_audio_at
+                        if self.metrics["first_tts_audio"] is None:
+                            self.metrics["first_tts_audio"] = now
+                    previous_chunk_at = now
+                    self.metrics["last_tts_audio"] = now
+
+                    source_rate = chunk.sample_rate or self.config.input_sample_rate
+                    output_duration_s = len(pcm_bytes) / 2 / source_rate
+                    segment_audio_ms += output_duration_s * 1000.0
+                    if "rtf" in chunk.metadata:
+                        local_rtf = chunk.metadata["rtf"]
+                    self.metrics["audio_chunks"] += 1
+                    self.metrics["output_audio_bytes"] += len(pcm_bytes)
+                    pcm = self._resample(np.frombuffer(pcm_bytes, dtype=np.int16), source_rate)
+                    self._enqueue_playback(pcm, segment_id)
+                request_finished_at = time.perf_counter()
+                request_ms = (request_finished_at - request_started_at) * 1000.0
+                end_to_end_ms = (
+                    (first_audio_at - queued_at) * 1000.0
+                    if first_audio_at is not None else request_ms + queue_wait_ms
                 )
-                with urllib.request.urlopen(request, timeout=90) as response:
-                    first_audio_at = None
-                    while not self._stop.is_set():
-                        pcm_bytes = response.read(19200)
-                        if not pcm_bytes:
-                            break
-
-                        now = time.perf_counter()
-                        if first_audio_at is None:
-                            first_audio_at = now
-                            time_to_first_byte_ms = (first_audio_at - request_started_at) * 1000.0
-                            punctuation_to_first_audio_ms = (
-                                first_audio_at - punctuation_detected_at
-                            ) * 1000.0
-                            self._record_average(
-                                "tts_last_time_to_first_byte_ms",
-                                "tts_avg_time_to_first_byte_ms",
-                                "tts_time_to_first_byte_metric_samples",
-                                time_to_first_byte_ms,
-                            )
-                            self._record_average(
-                                "tts_last_punctuation_to_first_audio_ms",
-                                "tts_avg_punctuation_to_first_audio_ms",
-                                "tts_punctuation_audio_metric_samples",
-                                punctuation_to_first_audio_ms,
-                            )
-                            with self._timing_lock:
-                                if segment_id in self._segment_timings:
-                                    self._segment_timings[segment_id]["first_audio_at"] = first_audio_at
-                            if self.metrics["first_tts_audio"] is None:
-                                self.metrics["first_tts_audio"] = now
-                        previous_chunk_at = now
-                        self.metrics["last_tts_audio"] = now
-
-                        output_duration_s = len(pcm_bytes) / 2 / self.config.input_sample_rate
-                        self.metrics["audio_chunks"] += 1
-                        self.metrics["output_audio_bytes"] += len(pcm_bytes)
-                        pcm = self._resample(np.frombuffer(pcm_bytes, dtype=np.int16))
-                        self._enqueue_playback(pcm, segment_id)
-                    request_finished_at = time.perf_counter()
-                    request_ms = (request_finished_at - request_started_at) * 1000.0
-                    end_to_end_ms = (
-                        (first_audio_at - queued_at) * 1000.0
-                        if first_audio_at is not None else request_ms + queue_wait_ms
+                samples = self.metrics["tts_metric_samples"] + 1
+                self.metrics["tts_last_queue_wait_ms"] = queue_wait_ms
+                self.metrics["tts_avg_queue_wait_ms"] = (
+                    queue_wait_ms
+                    if self.metrics["tts_avg_queue_wait_ms"] is None
+                    else self.metrics["tts_avg_queue_wait_ms"]
+                    + ((queue_wait_ms - self.metrics["tts_avg_queue_wait_ms"]) / samples)
+                )
+                self.metrics["tts_last_request_ms"] = request_ms
+                self.metrics["tts_avg_request_ms"] = (
+                    request_ms
+                    if self.metrics["tts_avg_request_ms"] is None
+                    else self.metrics["tts_avg_request_ms"]
+                    + ((request_ms - self.metrics["tts_avg_request_ms"]) / samples)
+                )
+                self.metrics["tts_last_audio_ms"] = segment_audio_ms
+                self.metrics["tts_avg_audio_ms"] = (
+                    segment_audio_ms
+                    if self.metrics["tts_avg_audio_ms"] is None
+                    else self.metrics["tts_avg_audio_ms"]
+                    + ((segment_audio_ms - self.metrics["tts_avg_audio_ms"]) / samples)
+                )
+                rtf = local_rtf if local_rtf is not None else (
+                    request_ms / segment_audio_ms if segment_audio_ms > 0 else None
+                )
+                if rtf is not None:
+                    self.metrics["tts_last_rtf"] = rtf
+                    self.metrics["tts_avg_rtf"] = (
+                        rtf
+                        if self.metrics["tts_avg_rtf"] is None
+                        else self.metrics["tts_avg_rtf"] + ((rtf - self.metrics["tts_avg_rtf"]) / samples)
                     )
-                    samples = self.metrics["tts_metric_samples"] + 1
-                    self.metrics["tts_last_queue_wait_ms"] = queue_wait_ms
-                    self.metrics["tts_avg_queue_wait_ms"] = (
-                        queue_wait_ms
-                        if self.metrics["tts_avg_queue_wait_ms"] is None
-                        else self.metrics["tts_avg_queue_wait_ms"]
-                        + ((queue_wait_ms - self.metrics["tts_avg_queue_wait_ms"]) / samples)
-                    )
-                    self.metrics["tts_last_request_ms"] = request_ms
-                    self.metrics["tts_avg_request_ms"] = (
-                        request_ms
-                        if self.metrics["tts_avg_request_ms"] is None
-                        else self.metrics["tts_avg_request_ms"]
-                        + ((request_ms - self.metrics["tts_avg_request_ms"]) / samples)
-                    )
-                    self.metrics["tts_last_segment_end_to_end_ms"] = end_to_end_ms
-                    self.metrics["tts_avg_segment_end_to_end_ms"] = (
-                        end_to_end_ms
-                        if self.metrics["tts_avg_segment_end_to_end_ms"] is None
-                        else self.metrics["tts_avg_segment_end_to_end_ms"]
-                        + ((end_to_end_ms - self.metrics["tts_avg_segment_end_to_end_ms"]) / samples)
-                    )
-                    self.metrics["tts_metric_samples"] = samples
-            except urllib.error.HTTPError as e:
-                detail = e.read().decode("utf-8", errors="replace")
-                self._emit({"type": "error", "message": f"TTS HTTP {e.code}: {detail}"})
+                self.metrics["tts_last_segment_end_to_end_ms"] = end_to_end_ms
+                self.metrics["tts_avg_segment_end_to_end_ms"] = (
+                    end_to_end_ms
+                    if self.metrics["tts_avg_segment_end_to_end_ms"] is None
+                    else self.metrics["tts_avg_segment_end_to_end_ms"]
+                    + ((end_to_end_ms - self.metrics["tts_avg_segment_end_to_end_ms"]) / samples)
+                )
+                self.metrics["tts_metric_samples"] = samples
             except Exception as e:
                 self._emit({"type": "error", "message": f"TTS failed: {e}"})
             finally:
@@ -462,11 +506,17 @@ class TranslatorSession:
                     0,
                 )
 
-    def _resample(self, pcm: np.ndarray) -> np.ndarray:
+    def _resample(self, pcm: np.ndarray, source_sample_rate: Optional[int] = None) -> np.ndarray:
         if len(pcm) == 0:
             return pcm
+        source_sample_rate = source_sample_rate or self.config.input_sample_rate
+        if source_sample_rate == self.config.output_sample_rate:
+            return pcm
+        g = gcd(self.config.output_sample_rate, source_sample_rate)
+        up = self.config.output_sample_rate // g
+        down = source_sample_rate // g
         f = pcm.astype(np.float32) / 32768.0
-        f = resample_poly(f, self._up, self._down)
+        f = resample_poly(f, up, down)
         return np.clip(f * 32767.0, -32768, 32767).astype(np.int16)
 
     def _enqueue_playback(self, pcm: np.ndarray, segment_id: Optional[int] = None):
@@ -581,6 +631,7 @@ class TranslatorSession:
                     }
                 },
             }))
+            self.metrics["connected_at"] = time.perf_counter()
             self._emit({"type": "status", "running": True, "message": "Connected"})
 
             wav = None
