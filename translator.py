@@ -34,6 +34,10 @@ class TranslatorConfig:
     output_sample_rate: int = 48000
     chunk_ms: int = 200
     output_prebuffer_ms: int = 500
+    soft_flush_idle_ms: int = 700
+    soft_flush_max_wait_ms: int = 1400
+    soft_flush_max_chars: int = 120
+    soft_flush_min_chars: int = 36
     tts_provider: str = "openai"
     tts_model: str = "gpt-4o-mini-tts"
     tts_voice: str = "marin"
@@ -55,9 +59,11 @@ class TranslatorSession:
         self._latency_lock = threading.Lock()
         self._playback_lock = threading.Lock()
         self._timing_lock = threading.Lock()
+        self._tts_buffer_lock = threading.Lock()
         self._pending_input = deque()
         self._tts_text_buffer = ""
         self._tts_text_started_at = None
+        self._tts_last_delta_at = None
         self._segment_seq = 0
         self._segment_timings = {}
         self.running = False
@@ -98,6 +104,13 @@ class TranslatorSession:
             "tts_segments_completed": 0,
             "tts_pending_segments": 0,
             "tts_last_segment_chars": 0,
+            "tts_last_flush_reason": None,
+            "tts_flush_punctuation": 0,
+            "tts_flush_phrase": 0,
+            "tts_flush_idle": 0,
+            "tts_flush_max_wait": 0,
+            "tts_flush_max_chars": 0,
+            "tts_flush_final": 0,
             "tts_last_queue_wait_ms": None,
             "tts_avg_queue_wait_ms": None,
             "tts_last_request_ms": None,
@@ -143,6 +156,7 @@ class TranslatorSession:
             self._segment_timings = {}
         self._tts_text_buffer = ""
         self._tts_text_started_at = None
+        self._tts_last_delta_at = None
         self.metrics["start"] = time.perf_counter()
         self.metrics["tts_provider"] = self.config.tts_provider
         self.metrics["tts_model"] = self.config.tts_model
@@ -170,7 +184,7 @@ class TranslatorSession:
         with self._playback_lock:
             playback_buffer_ms = self.metrics["playback_buffer_ms"]
         return {
-            "metric_schema": 7,
+            "metric_schema": 8,
             "running": self.running,
             "runtime_s": round(now - metric_start, 1) if metric_start else 0.0,
             "connect_time_ms": round((m["connected_at"] - start) * 1000, 1)
@@ -197,6 +211,13 @@ class TranslatorSession:
             "tts_segments_completed": m["tts_segments_completed"],
             "tts_pending_segments": m["tts_pending_segments"],
             "tts_last_segment_chars": m["tts_last_segment_chars"],
+            "tts_last_flush_reason": m["tts_last_flush_reason"],
+            "tts_flush_punctuation": m["tts_flush_punctuation"],
+            "tts_flush_phrase": m["tts_flush_phrase"],
+            "tts_flush_idle": m["tts_flush_idle"],
+            "tts_flush_max_wait": m["tts_flush_max_wait"],
+            "tts_flush_max_chars": m["tts_flush_max_chars"],
+            "tts_flush_final": m["tts_flush_final"],
             "tts_last_queue_wait_ms": round(m["tts_last_queue_wait_ms"], 1)
                 if m["tts_last_queue_wait_ms"] is not None else None,
             "tts_avg_queue_wait_ms": round(m["tts_avg_queue_wait_ms"], 1)
@@ -307,35 +328,138 @@ class TranslatorSession:
             voice=self.config.tts_voice,
         )
 
-    def _queue_tts_text(self, delta: str = "", final: bool = False, received_at: Optional[float] = None):
-        now = received_at if received_at is not None else time.perf_counter()
-        if delta:
-            if not self._tts_text_buffer.strip() and delta.strip():
-                self._tts_text_started_at = now
-            self._tts_text_buffer += delta
+    def _segmentation_limits(self) -> dict:
+        with self._playback_lock:
+            playback_buffer_ms = self.metrics["playback_buffer_ms"]
+        pending = self.metrics["tts_pending_segments"]
+        if pending > 0 or playback_buffer_ms > 1200:
+            return {
+                "idle_ms": max(self.config.soft_flush_idle_ms, 1000),
+                "max_wait_ms": max(self.config.soft_flush_max_wait_ms, 2200),
+                "max_chars": max(self.config.soft_flush_max_chars, 180),
+                "min_chars": max(self.config.soft_flush_min_chars, 55),
+            }
+        if playback_buffer_ms < 400:
+            return {
+                "idle_ms": min(self.config.soft_flush_idle_ms, 650),
+                "max_wait_ms": min(self.config.soft_flush_max_wait_ms, 1200),
+                "max_chars": min(self.config.soft_flush_max_chars, 90),
+                "min_chars": min(self.config.soft_flush_min_chars, 30),
+            }
+        return {
+            "idle_ms": self.config.soft_flush_idle_ms,
+            "max_wait_ms": self.config.soft_flush_max_wait_ms,
+            "max_chars": self.config.soft_flush_max_chars,
+            "min_chars": self.config.soft_flush_min_chars,
+        }
 
+    @staticmethod
+    def _looks_speakable(text: str) -> bool:
+        words = text.strip().split()
+        if len(words) < 3:
+            return False
+        dangling = {
+            "a", "an", "and", "are", "as", "at", "be", "because", "been",
+            "being", "but", "by", "for", "from", "if", "in", "is", "of",
+            "on", "or", "that", "the", "to", "was", "were", "when",
+            "where", "which", "who", "with",
+        }
+        return words[-1].strip(" ,;:").lower() not in dangling
+
+    @staticmethod
+    def _last_index_of_any(text: str, marks: str, limit: Optional[int] = None) -> int:
+        search = text if limit is None else text[:limit]
+        idx = -1
+        for mark in marks:
+            idx = max(idx, search.rfind(mark))
+        return idx
+
+    def _choose_soft_split(self, text: str, target: Optional[int] = None) -> int:
+        limit = min(target or len(text), len(text))
+        split_at = self._last_index_of_any(text, ",;:", limit)
+        if split_at >= self.config.soft_flush_min_chars:
+            return split_at + 1
+        split_at = text.rfind(" ", 0, limit)
+        if split_at >= self.config.soft_flush_min_chars:
+            return split_at
+        return len(text)
+
+    def _extract_tts_segment(
+        self,
+        now: float,
+        final: bool = False,
+        monitor_only: bool = False,
+    ) -> Optional[tuple[str, Optional[float], float, str]]:
         text = self._tts_text_buffer
-        flush_upto = -1
-        for mark in ".!?":
-            flush_upto = max(flush_upto, text.rfind(mark))
+        if not text.strip():
+            return None
+
+        text_started_at = self._tts_text_started_at
+        last_delta_at = self._tts_last_delta_at or now
+        limits = self._segmentation_limits()
+
+        flush_upto = self._last_index_of_any(text, ".!?")
+        reason = None
+        split_pos = None
 
         if final:
-            segment = text.strip()
-            punctuation_detected_at = now
-            text_started_at = self._tts_text_started_at
-            self._tts_text_buffer = ""
-            self._tts_text_started_at = None
+            split_pos = len(text)
+            reason = "final"
         elif flush_upto >= 0:
-            segment = text[:flush_upto + 1].strip()
-            punctuation_detected_at = now
-            text_started_at = self._tts_text_started_at
-            remainder = text[flush_upto + 1:].lstrip()
-            self._tts_text_buffer = remainder
-            self._tts_text_started_at = now if remainder.strip() else None
+            split_pos = flush_upto + 1
+            reason = "punctuation"
         else:
+            age_ms = (now - text_started_at) * 1000.0 if text_started_at is not None else 0.0
+            idle_ms = (now - last_delta_at) * 1000.0
+            stripped = text.strip()
+            if len(stripped) >= limits["min_chars"]:
+                phrase_upto = self._last_index_of_any(text, ",;:")
+                if phrase_upto >= limits["min_chars"] and len(text[phrase_upto + 1:].strip()) <= 24:
+                    candidate = text[:phrase_upto + 1].strip()
+                    if self._looks_speakable(candidate):
+                        split_pos = phrase_upto + 1
+                        reason = "phrase"
+                if reason is None and len(stripped) >= limits["max_chars"]:
+                    split_pos = self._choose_soft_split(text, limits["max_chars"])
+                    reason = "max_chars"
+                if reason is None and age_ms >= limits["max_wait_ms"] and self._looks_speakable(stripped):
+                    split_pos = self._choose_soft_split(text)
+                    reason = "max_wait"
+                if (
+                    reason is None
+                    and monitor_only
+                    and idle_ms >= limits["idle_ms"]
+                    and self._looks_speakable(stripped)
+                ):
+                    split_pos = self._choose_soft_split(text)
+                    reason = "idle"
+
+        if reason is None or split_pos is None:
+            return None
+
+        segment = text[:split_pos].strip()
+        remainder = text[split_pos:].lstrip()
+        self._tts_text_buffer = remainder
+        self._tts_text_started_at = now if remainder.strip() else None
+        self._tts_last_delta_at = now if remainder.strip() else None
+        return segment, text_started_at, now, reason
+
+    def _enqueue_tts_segment(
+        self,
+        segment: str,
+        text_started_at: Optional[float],
+        boundary_detected_at: float,
+        reason: str,
+    ):
+        segment = segment.strip()
+        if not segment:
             return
 
-        segment = segment.strip()
+        metric_key = f"tts_flush_{reason}"
+        if metric_key in self.metrics:
+            self.metrics[metric_key] += 1
+        self.metrics["tts_last_flush_reason"] = reason
+
         while segment:
             if len(segment) <= 3800:
                 part = segment
@@ -356,7 +480,7 @@ class TranslatorSession:
                 segment_id = self._segment_seq
                 self._segment_timings[segment_id] = {
                     "text_started_at": text_started_at,
-                    "punctuation_detected_at": punctuation_detected_at,
+                    "punctuation_detected_at": boundary_detected_at,
                     "queued_at": queued_at,
                     "first_audio_at": None,
                     "first_playback_at": None,
@@ -372,17 +496,40 @@ class TranslatorSession:
                 "tts_last_punctuation_to_queue_ms",
                 "tts_avg_punctuation_to_queue_ms",
                 "tts_punctuation_queue_metric_samples",
-                (queued_at - punctuation_detected_at) * 1000.0,
+                (queued_at - boundary_detected_at) * 1000.0,
             )
             self._tts_q.put({
                 "id": segment_id,
                 "text": part,
                 "queued_at": queued_at,
-                "punctuation_detected_at": punctuation_detected_at,
+                "punctuation_detected_at": boundary_detected_at,
             })
             self.metrics["tts_segments_queued"] += 1
             self.metrics["tts_pending_segments"] += 1
             self.metrics["tts_last_segment_chars"] = len(part)
+
+    def _queue_tts_text(self, delta: str = "", final: bool = False, received_at: Optional[float] = None):
+        now = received_at if received_at is not None else time.perf_counter()
+        with self._tts_buffer_lock:
+            if delta:
+                if not self._tts_text_buffer.strip() and delta.strip():
+                    self._tts_text_started_at = now
+                if delta.strip():
+                    self._tts_last_delta_at = now
+                self._tts_text_buffer += delta
+            extracted = self._extract_tts_segment(now, final=final)
+        if not extracted:
+            return
+        self._enqueue_tts_segment(*extracted)
+
+    def _tts_flush_monitor(self):
+        while not self._stop.is_set() and not self._draining.is_set():
+            time.sleep(0.1)
+            now = time.perf_counter()
+            with self._tts_buffer_lock:
+                extracted = self._extract_tts_segment(now, monitor_only=True)
+            if extracted:
+                self._enqueue_tts_segment(*extracted)
 
     def _tts_worker(self):
         previous_chunk_at = None
@@ -644,8 +791,10 @@ class TranslatorSession:
             frames_per_chunk = int(cfg.input_sample_rate * cfg.chunk_ms / 1000)
             sender = threading.Thread(target=self._sender, daemon=True)
             tts_worker = threading.Thread(target=self._tts_worker, daemon=True)
+            flush_monitor = threading.Thread(target=self._tts_flush_monitor, daemon=True)
             sender.start()
             tts_worker.start()
+            flush_monitor.start()
 
             player = None
             try:
@@ -704,6 +853,7 @@ class TranslatorSession:
                             player.join(timeout=20)
             finally:
                 sender.join(timeout=2)
+                flush_monitor.join(timeout=2)
                 if wav:
                     wav.close()
                 self._stop.set()

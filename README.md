@@ -24,7 +24,7 @@ Microfono fisico
   -> captura PCM 24 kHz
   -> Realtime Translation
   -> transcript traducido
-  -> segmentacion por frases
+  -> segmentacion hibrida por puntuacion, pausa, tiempo y longitud
   -> cola TTS
   -> generacion de audio sintetizado
   -> remuestreo al sample rate de salida
@@ -196,10 +196,11 @@ Las metricas actuales reflejan el pipeline nuevo basado en transcript traducido 
 - `First Playback`
 - `Latest Segment E2E`
 - `Text Wait`
-- `Punct To Queue`
+- `Flush Reason`
+- `Flush To Queue`
 - `TTS First Byte`
-- `Punct To Audio`
-- `Punct To Playback`
+- `Flush To Audio`
+- `Flush To Playback`
 - `Average Segment E2E`
 - `Average TTS Request`
 - `TTS Audio Len`
@@ -223,6 +224,7 @@ Estas metricas ayudan a distinguir:
 - demora inicial de traduccion,
 - espera de segmentacion,
 - si el signo `.`, `!` o `?` se detecta rapido,
+- si el audio sale por puntuacion, pausa, frase parcial, tiempo maximo o longitud maxima,
 - cola TTS,
 - tiempo de generacion de voz,
 - comportamiento del buffer de salida,
@@ -233,13 +235,23 @@ Para diagnosticar latencia entre texto visible y audio:
 - `Runtime`, `First Transcript`, `First TTS Audio` y `First Playback` se miden desde que la sesion Realtime queda conectada. La demora previa queda separada en `Connect Time`.
 - `Connect Time` mide desde que se inicia la sesion local hasta que se establece la conexion Realtime y se envia la configuracion inicial.
 - `TTS Provider` deja claro si la sesion uso OpenAI o XTTS local, junto con modelo y voz.
-- `Text Wait` mide cuanto tiempo estuvo el texto visible acumulandose hasta que llego puntuacion o fin de segmento.
-- `Punct To Queue` deberia estar cerca de 0 ms. Si sube, el problema esta en la deteccion/encolado local.
+- `Text Wait` mide cuanto tiempo estuvo el texto visible acumulandose hasta que se disparo un flush.
+- `Flush Reason` muestra que regla disparo el ultimo segmento: `Punctuation`, `Phrase`, `Idle`, `Max Wait`, `Max Chars` o `Final`.
+- `Flush To Queue` deberia estar cerca de 0 ms. Si sube, el problema esta en la deteccion/encolado local.
 - `TTS First Byte` mide el tiempo del request de speech hasta recibir los primeros bytes de audio.
-- `Punct To Audio` mide desde que se detecto puntuacion hasta que llego el primer audio del TTS.
-- `Punct To Playback` mide desde que se detecto puntuacion hasta el primer `write` al dispositivo de salida. Este es el numero mas cercano a "ya deberia escucharse", aunque el driver o cable virtual todavia puede agregar algo de buffer propio.
+- `Flush To Audio` mide desde que se disparo el flush hasta que llego el primer audio del TTS.
+- `Flush To Playback` mide desde que se disparo el flush hasta el primer `write` al dispositivo de salida. Este es el numero mas cercano a "ya deberia escucharse", aunque el driver o cable virtual todavia puede agregar algo de buffer propio.
 - `TTS Audio Len` mide cuantos ms de audio genero el ultimo segmento.
 - `TTS RTF` mide tiempo de generacion dividido por duracion del audio. Menor que `1.0` significa mas rapido que tiempo real; mayor que `1.0` indica que el backend no alcanza el ritmo del habla/audio.
+
+La segmentacion no espera siempre un punto final. La puntuacion `.`, `!` y `?` sigue siendo el flush mas fuerte, pero tambien puede cortar por:
+
+- pausa sin nuevos deltas de transcript,
+- limite maximo de tiempo del segmento,
+- limite maximo de caracteres,
+- marcas de frase como `,`, `;` o `:` cuando el fragmento ya parece pronunciable.
+
+Las reglas son adaptativas: si hay cola TTS o mucho audio pendiente de playback, la app agrupa mas texto; si el sistema esta libre, corta antes para bajar latencia.
 
 ## Notas operativas
 

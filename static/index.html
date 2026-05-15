@@ -453,10 +453,15 @@ select option { background: var(--card); }
         <div class="metric">
           <div class="metric-lbl">Text Wait</div>
           <div class="metric-val" id="mTextWait">—</div>
-          <div class="metric-sub">ms waiting for punctuation</div>
+          <div class="metric-sub">ms waiting for flush</div>
         </div>
         <div class="metric">
-          <div class="metric-lbl">Punct To Queue</div>
+          <div class="metric-lbl">Flush Reason</div>
+          <div class="metric-val" id="mFlushReason">—</div>
+          <div class="metric-sub" id="mFlushCounts">segmentation trigger</div>
+        </div>
+        <div class="metric">
+          <div class="metric-lbl">Flush To Queue</div>
           <div class="metric-val" id="mPunctQueue">—</div>
           <div class="metric-sub">ms detection overhead</div>
         </div>
@@ -466,12 +471,12 @@ select option { background: var(--card); }
           <div class="metric-sub">ms request to first bytes</div>
         </div>
         <div class="metric">
-          <div class="metric-lbl">Punct To Audio</div>
+          <div class="metric-lbl">Flush To Audio</div>
           <div class="metric-val" id="mPunctAudio">—</div>
           <div class="metric-sub">ms until TTS bytes</div>
         </div>
         <div class="metric">
-          <div class="metric-lbl">Punct To Playback</div>
+          <div class="metric-lbl">Flush To Playback</div>
           <div class="metric-val" id="mPunctPlayback">—</div>
           <div class="metric-sub">ms until device write</div>
         </div>
@@ -719,6 +724,8 @@ function onMetrics(data) {
   setText('mFirstPlayback', hasPipelineMetrics ? fmtMs(data.first_playback_ms) : 'old api');
   setText('mLatestSegment', hasPipelineMetrics ? fmtMs(data.tts_last_segment_end_to_end_ms) : 'old api');
   setText('mTextWait', hasLatencyBreakdown ? fmtMs(data.tts_last_text_wait_ms) : 'old api');
+  setText('mFlushReason', data.tts_last_flush_reason ? prettyFlushReason(data.tts_last_flush_reason) : '—');
+  setText('mFlushCounts', formatFlushCounts(data));
   setText('mPunctQueue', hasLatencyBreakdown ? fmtMs(data.tts_last_punctuation_to_queue_ms) : 'old api');
   setText('mTtsFirstByte', hasLatencyBreakdown ? fmtMs(data.tts_last_time_to_first_byte_ms) : 'old api');
   setText('mPunctAudio', hasLatencyBreakdown ? fmtMs(data.tts_last_punctuation_to_first_audio_ms) : 'old api');
@@ -801,6 +808,31 @@ function fmtBytes(b) {
   if (b < 1024)            return b + ' B';
   if (b < 1024 * 1024)     return (b / 1024).toFixed(1) + ' KB';
   return (b / 1024 / 1024).toFixed(2) + ' MB';
+}
+
+function prettyFlushReason(reason) {
+  const labels = {
+    punctuation: 'Punctuation',
+    phrase: 'Phrase',
+    idle: 'Idle',
+    max_wait: 'Max Wait',
+    max_chars: 'Max Chars',
+    final: 'Final',
+  };
+  return labels[reason] || reason;
+}
+
+function formatFlushCounts(data) {
+  if (!data || data.metric_schema < 8) return 'segmentation trigger';
+  const parts = [
+    ['P', data.tts_flush_punctuation],
+    ['Ph', data.tts_flush_phrase],
+    ['I', data.tts_flush_idle],
+    ['W', data.tts_flush_max_wait],
+    ['C', data.tts_flush_max_chars],
+    ['F', data.tts_flush_final],
+  ].filter(([, value]) => value);
+  return parts.length ? parts.map(([key, value]) => `${key}:${value}`).join(' ') : 'no flushes yet';
 }
 
 // ── Init ──────────────────────────────────────────────────────────────────────
